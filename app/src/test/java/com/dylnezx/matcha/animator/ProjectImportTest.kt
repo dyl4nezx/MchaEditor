@@ -11,8 +11,17 @@ import com.dylnezx.matcha.animator.data.model.Model3DLayer
 import com.dylnezx.matcha.animator.data.model.Project
 import com.dylnezx.matcha.animator.data.model.Scene
 import com.dylnezx.matcha.animator.data.model.Transform
+import com.dylnezx.matcha.animator.data.db.ProjectDao
+import com.dylnezx.matcha.animator.data.db.entities.ProjectEntity
 import com.dylnezx.matcha.animator.data.project.MchaProjectArchive
+import com.dylnezx.matcha.animator.data.project.ProjectRepository
+import com.dylnezx.matcha.animator.data.project.ProjectSerializer
+import com.dylnezx.matcha.animator.data.project.ProjectStorageManager
 import com.dylnezx.matcha.animator.data.project.import.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -222,6 +231,83 @@ class ProjectImportTest {
             assertFalse(File(extractDir.parentFile, "also_evil.txt").exists())
         } finally {
             extractDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testProjectStorageWriteRenameDeleteAndSync() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = Files.createTempDirectory("matcha_projects_dir_test").toFile()
+        val projectsDir = File(tempRoot, "MatchaEditor/.Projects")
+        try {
+            val fakeDao = object : ProjectDao {
+                private val items = LinkedHashMap<String, ProjectEntity>()
+                private val flow = MutableStateFlow<List<ProjectEntity>>(emptyList())
+
+                override fun getAllProjectsFlow(): Flow<List<ProjectEntity>> = flow
+                override suspend fun getProjectById(id: String): ProjectEntity? = items[id]
+                override suspend fun insertProject(project: ProjectEntity) {
+                    items[project.id] = project
+                    flow.value = items.values.toList()
+                }
+                override suspend fun deleteProjectById(id: String) {
+                    items.remove(id)
+                    flow.value = items.values.toList()
+                }
+            }
+
+            val storage = ProjectStorageManager(context, overrideDir = projectsDir)
+            val repo = ProjectRepository(fakeDao, storage)
+
+            val proj = Project(
+                id = "p_store_1",
+                name = "First Name",
+                lastEdited = 1000L,
+                width = 1080,
+                height = 1920,
+                fps = 30,
+                scenes = listOf(Scene("s1", 3000L, emptyList()))
+            )
+            val entity = ProjectEntity(
+                id = proj.id,
+                name = proj.name,
+                lastEdited = proj.lastEdited,
+                width = proj.width,
+                height = proj.height,
+                fps = proj.fps,
+                serializedData = ProjectSerializer.serializeProject(proj)
+            )
+            repo.insertProject(entity)
+            assertEquals(1, storage.listProjectFiles().size)
+            assertTrue(storage.listProjectFiles().first().name.startsWith("First_Name__p_store_1"))
+
+            repo.renameProject("p_store_1", "Renamed Project")
+            val afterRename = storage.listProjectFiles()
+            assertEquals(1, afterRename.size)
+            assertTrue(afterRename.first().name.startsWith("Renamed_Project__p_store_1"))
+
+            // Drop an external packed .mcha archive into .Projects/ and sync
+            val extProject = Project(
+                id = "p_external_2",
+                name = "Dropped Archive",
+                lastEdited = 2000L,
+                width = 1280,
+                height = 720,
+                fps = 24,
+                scenes = listOf(Scene("s2", 4000L, emptyList()))
+            )
+            val extFile = File(projectsDir, "dropped.mcha")
+            extFile.outputStream().use { out ->
+                MchaProjectArchive.packToOutputStream(context, extProject, out)
+            }
+            repo.syncWithStorage()
+            val allInDb = fakeDao.getAllProjectsFlow().first()
+            assertTrue(allInDb.any { it.id == "p_external_2" && it.name == "Dropped Archive" })
+
+            repo.deleteProject("p_store_1")
+            assertTrue(storage.listProjectFiles().none { it.name.contains("p_store_1") })
+        } finally {
+            tempRoot.deleteRecursively()
         }
     }
 }

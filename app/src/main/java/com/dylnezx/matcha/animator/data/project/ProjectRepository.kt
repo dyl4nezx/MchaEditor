@@ -40,8 +40,13 @@ fun resolveUniqueProjectName(
     }
 }
 
-class ProjectRepository(private val dao: ProjectDao) {
+class ProjectRepository(
+    private val dao: ProjectDao,
+    private val storage: ProjectStorageManager? = null
+) {
     fun getAllProjectsFlow(): Flow<List<ProjectEntity>> = dao.getAllProjectsFlow()
+
+    fun getProjectsDirectoryPath(): String? = storage?.getProjectsDir()?.absolutePath
 
     suspend fun getProjectById(id: String): ProjectEntity? = withContext(Dispatchers.IO) {
         dao.getProjectById(id)
@@ -49,10 +54,47 @@ class ProjectRepository(private val dao: ProjectDao) {
 
     suspend fun insertProject(project: ProjectEntity) = withContext(Dispatchers.IO) {
         dao.insertProject(project)
+        storage?.writeProject(project)
     }
 
     suspend fun deleteProject(id: String) = withContext(Dispatchers.IO) {
         dao.deleteProjectById(id)
+        storage?.deleteProject(id)
+    }
+
+    /**
+     * Ensures Room and `MatchaEditor/.Projects/` are in sync on startup:
+     * - Mirrors any existing DB project missing on disk into `.Projects/`
+     * - Indexes any `.mcha` file placed externally into `.Projects/` into Room
+     */
+    suspend fun syncWithStorage() = withContext(Dispatchers.IO) {
+        val mgr = storage ?: return@withContext
+        val existing = dao.getAllProjectsFlow().first()
+        val existingIds = existing.map { it.id }.toMutableSet()
+
+        val diskFiles = mgr.listProjectFiles()
+        val diskIds = diskFiles.mapNotNull { mgr.extractProjectIdFromFileName(it.name) }.toSet()
+
+        // Mirror existing DB projects missing from .Projects/
+        existing.forEach { entity ->
+            val safeId = entity.id.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "unknown" }
+            if (safeId !in diskIds) {
+                mgr.writeProject(entity)
+            }
+        }
+
+        // Import any new .mcha files added externally to .Projects/
+        diskFiles.forEach { file ->
+            val encodedId = mgr.extractProjectIdFromFileName(file.name)
+            if (encodedId != null && existingIds.any { it.replace(Regex("[^A-Za-z0-9_-]"), "_") == encodedId }) {
+                return@forEach
+            }
+            val loaded = mgr.readProjectFile(file) ?: return@forEach
+            if (loaded.id !in existingIds) {
+                dao.insertProject(loaded)
+                existingIds.add(loaded.id)
+            }
+        }
     }
 
     suspend fun resolveUniqueName(
@@ -95,6 +137,7 @@ class ProjectRepository(private val dao: ProjectDao) {
             serializedData = newSerialized
         )
         dao.insertProject(copy)
+        storage?.writeProject(copy)
         copy
     }
 
@@ -127,6 +170,7 @@ class ProjectRepository(private val dao: ProjectDao) {
             serializedData = newSerialized
         )
         dao.insertProject(entity)
+        storage?.writeProject(entity)
         entity
     }
 
@@ -151,6 +195,7 @@ class ProjectRepository(private val dao: ProjectDao) {
             serializedData = serialized
         )
         dao.insertProject(entity)
+        storage?.writeProject(entity)
         entity
     }
 
@@ -179,6 +224,7 @@ class ProjectRepository(private val dao: ProjectDao) {
             serializedData = serialized
         )
         dao.insertProject(updatedEntity)
+        storage?.writeProject(updatedEntity)
         updatedEntity
     }
 
@@ -207,6 +253,7 @@ class ProjectRepository(private val dao: ProjectDao) {
             serializedData = newSerialized
         )
         dao.insertProject(updatedEntity)
+        storage?.writeProject(updatedEntity)
         updatedEntity
     }
 }
