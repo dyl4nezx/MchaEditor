@@ -101,23 +101,19 @@ fun HomeScreen(
                     }
                 }
 
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    viewModel.importProjectBytes(
-                        fileName = fileName,
-                        bytes = bytes,
-                        onSuccess = { imported, report ->
-                            latestImportProject = imported
-                            latestImportReport = report
-                        },
-                        onError = { err ->
-                            Log.e("HomeScreen", "Failed to import project: $err")
-                            Toast.makeText(context, "Failed to import project: $err", Toast.LENGTH_LONG).show()
-                        }
-                    )
-                } else {
-                    Toast.makeText(context, "Selected project file is empty", Toast.LENGTH_SHORT).show()
-                }
+                viewModel.importProjectUri(
+                    context = context,
+                    uri = uri,
+                    fileName = fileName,
+                    onSuccess = { imported, report ->
+                        latestImportProject = imported
+                        latestImportReport = report
+                    },
+                    onError = { err ->
+                        Log.e("HomeScreen", "Failed to import project: $err")
+                        Toast.makeText(context, "Failed to import project: $err", Toast.LENGTH_LONG).show()
+                    }
+                )
             } catch (e: Exception) {
                 Log.e("HomeScreen", "Error reading project file", e)
                 Toast.makeText(context, "Error reading file: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
@@ -125,22 +121,35 @@ fun HomeScreen(
         }
     }
 
-    // File Exporter Launcher for Exporting .mcha Project
+    // File Exporter Launcher for Exporting packed .mcha Project Archive (project + used media)
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         val target = projectToExport
         if (uri != null && target != null) {
-            try {
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.writer().write(target.serializedData)
+            projectToExport = null
+            Toast.makeText(context, "Packing \"${target.name}.mcha\"…", Toast.LENGTH_SHORT).show()
+            viewModel.exportProjectToUri(
+                context = context,
+                entity = target,
+                outputUri = uri,
+                onComplete = { result ->
+                    val message = when {
+                        result.missingMediaUris.isNotEmpty() ->
+                            "Exported \"${target.name}.mcha\" (${result.packedMediaCount} media packed, ${result.missingMediaUris.size} unavailable)."
+                        result.packedMediaCount > 0 ->
+                            "Exported \"${target.name}.mcha\" with ${result.packedMediaCount} media file(s)."
+                        else ->
+                            "Project \"${target.name}.mcha\" exported successfully!"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                },
+                onError = { err ->
+                    Toast.makeText(context, "Failed to export .mcha project: $err", Toast.LENGTH_LONG).show()
                 }
-                Toast.makeText(context, "Project \"${target.name}.mcha\" exported successfully!", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(context, "Failed to export .mcha project: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-            } finally {
-                projectToExport = null
-            }
+            )
+        } else {
+            projectToExport = null
         }
     }
 

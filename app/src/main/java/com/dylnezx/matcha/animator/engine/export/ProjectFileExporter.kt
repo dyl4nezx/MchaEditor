@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.dylnezx.matcha.animator.data.model.Project
-import com.dylnezx.matcha.animator.data.project.ProjectSerializer
+import com.dylnezx.matcha.animator.data.project.MchaProjectArchive
 
 class ProjectFileExporter(private val context: Context) {
 
@@ -14,24 +14,28 @@ class ProjectFileExporter(private val context: Context) {
         onProgress: (Float) -> Unit,
         onComplete: () -> Unit,
         onError: (Exception) -> Unit,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        onPackResult: ((MchaProjectArchive.PackResult) -> Unit)? = null
     ) {
         Thread {
             try {
                 if (isCancelled()) throw java.util.concurrent.CancellationException("Export cancelled")
-                onProgress(0.2f)
-                val json = ProjectSerializer.serializeProject(project)
-                if (isCancelled()) throw java.util.concurrent.CancellationException("Export cancelled")
-                onProgress(0.6f)
+                onProgress(0.05f)
 
                 val outputStream = context.contentResolver.openOutputStream(outputUri)
                     ?: throw IllegalStateException("Cannot open output stream for Project file")
 
-                outputStream.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
-                    out.flush()
+                val packResult = outputStream.use { out ->
+                    MchaProjectArchive.packToOutputStream(
+                        context = context,
+                        project = project,
+                        outputStream = out,
+                        onProgress = onProgress,
+                        isCancelled = isCancelled
+                    )
                 }
 
+                onPackResult?.invoke(packResult)
                 onProgress(1.0f)
                 onComplete()
             } catch (e: Exception) {

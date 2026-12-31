@@ -997,7 +997,7 @@ fun ExportScreen(
                     )
                     ExportOptionButton(
                         title = "Project (.mcha)",
-                        subtitle = "Archive for editing later",
+                        subtitle = "Project + media bundled",
                         icon = Icons.Rounded.FolderZip,
                         testTag = "export_project_button",
                         onClick = { projectLauncher.launch(buildExportFilename(projName, ExportFormat.PROJECT)) },

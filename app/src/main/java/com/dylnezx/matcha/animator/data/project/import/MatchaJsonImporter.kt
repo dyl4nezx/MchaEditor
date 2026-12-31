@@ -12,6 +12,9 @@ class MatchaJsonImporter : ProjectImporter {
     override val supportedExtensions: List<String> = listOf("mcha", "matcha", "json")
 
     override fun canImport(fileName: String, header: ByteArray): Boolean {
+        if (com.dylnezx.matcha.animator.data.project.MchaProjectArchive.isZipArchive(header)) {
+            return false
+        }
         val hasExt = supportedExtensions.any { fileName.endsWith(".$it", ignoreCase = true) }
         val headerStr = String(header.take(minOf(header.size, 512)).toByteArray(), StandardCharsets.UTF_8).trimStart()
         val looksLikeJson = headerStr.startsWith("{") && (headerStr.contains("\"scenes\"") || headerStr.contains("\"lastEdited\"") || headerStr.contains("\"layers\"") || headerStr.contains("\"fps\""))
