@@ -1,0 +1,6 @@
+{
+  "name": "MchaEditor",
+  "description": "A fully functional, production-grade Android animation app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

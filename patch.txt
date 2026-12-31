@@ -1,0 +1,57 @@
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var isExporting by remember { mutableStateOf(false) }
+    var exportProgress by remember { mutableStateOf(0f) }
+    val mp4Exporter = remember { Mp4Exporter(context) }
+
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri ->
+        if (uri != null) {
+            isExporting = true
+            exportProgress = 0f
+            coroutineScope.launch {
+                val project = repository.getProject(projectId)
+                if (project != null) {
+                    mp4Exporter.export(
+                        project = project,
+                        outputUri = uri,
+                        onProgress = { progress ->
+                            exportProgress = progress
+                        },
+                        onComplete = {
+                            coroutineScope.launch(Dispatchers.Main) {
+                                isExporting = false
+                                Toast.makeText(context, "Export Complete!", Toast.LENGTH_SHORT).show()
+                                onBack()
+                            }
+                        },
+                        onError = { e ->
+                            coroutineScope.launch(Dispatchers.Main) {
+                                isExporting = false
+                                Toast.makeText(context, "Export Failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                } else {
+                    isExporting = false
+                    Toast.makeText(context, "Project not found", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    if (isExporting) {
+        AlertDialog(
+            onDismissRequest = { /* Cannot dismiss */ },
+            title = { Text("Exporting MP4") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    CircularProgressIndicator(progress = { exportProgress })
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text("${(exportProgress * 100).toInt()}%")
+                }
+            },
+            confirmButton = {}
+        )
+    }

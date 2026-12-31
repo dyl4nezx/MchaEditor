@@ -1,0 +1,573 @@
+# MatchaAnimate vs CapCut: why the video preview lags, and how to fix it
+
+> **Scope and honesty note**
+> - **Matcha**: I read the source from `matchaanimate (3).zip` (render path, editor playback loop, build config). Every Matcha claim below points to real code.
+> - **CapCut**: I only inspected the APK's file list (native libraries). I did **not** decompile it. The architecture described for CapCut is *inferred* from the library names and from how this kind of editor is normally built. It is labelled as such.
+> - **The fix code has not been compiled or run on a device** (no Android SDK here). Treat it as a carefully written patch to review and profile, not a verified drop-in.
+
+---
+
+## 1. TL;DR
+
+Matcha's preview asks `MediaMetadataRetriever` to produce **one full-resolution still image at a time, on demand, from a freshly spawned thread**, then draws it with the **CPU canvas**. That API is built for thumbnails, not playback. Every preview frame is effectively a "seek and decode a thumbnail" request, and when the answer isn't ready the renderer re-draws the previous (stale) frame. That is the stutter you see.
+
+CapCut-class editors use a **continuous hardware decoder** that runs ahead of the playhead into a small frame buffer, scale frames down for preview, and composite on the **GPU**. Playback just reads the next already-decoded frame.
+
+The biggest wins, in order:
+
+1. Replace per-frame `getFrameAtTime` with a **continuous `MediaCodec` decoder + look-ahead frame buffer** (Section 4.1).
+2. Draw with a **hardware canvas** (`lockHardwareCanvas()`) instead of `lockCanvas()` (Section 4.2).
+3. Stop doing heavy work **every frame on the UI thread** (`setLayers` on every recomposition) (Section 4.3).
+4. Fix the **playback clock** that truncates time and runs slow (Section 4.4).
+
+---
+
+## 2. Side-by-side comparison
+
+| Stage | MatchaAnimate (from source) | CapCut (inferred; libs seen in APK) | Effect on preview |
+|---|---|---|---|
+| **Video decode** | `MediaMetadataRetriever.getFrameAtTime(..., OPTION_CLOSEST)` per requested frame (`RenderThread.getVideoFrame`) | Continuous decoder pipeline. APK ships `libttvesdk.so` (11.8 MB, ByteDance video editing SDK), `libttffmpeg.so`, `libvideodec.so`, `libbytevc0.so` | Matcha re-seeks for each frame. CapCut decodes forward once and streams |
+| **Seeking cost** | `OPTION_CLOSEST` decodes from the previous keyframe up to the target frame **every time** | Seek once, then decode sequentially (cheap frame-to-frame) | Long-GOP phone video makes each Matcha request cost many frames of decoding |
+| **Threading** | New `Thread{}` per missing frame, all calling the **same retriever** concurrently | Dedicated decode threads, bounded queues | Retriever is not thread-safe. Piled-up threads cause contention, wasted work and unpredictable latency |
+| **Look-ahead** | None. Only asks for the frame at the *current* time | Decodes ahead of the playhead into a ring buffer | Matcha always lags the playhead. CapCut is already there |
+| **Frame size** | Full-resolution `Bitmap` (e.g. 1080p ≈ 8 MB each) | Preview proxies / downscaled textures (inferred) | Matcha moves and draws far more pixels than a phone preview needs |
+| **Cache policy** | `if (size > 30) videoFrameCache.clear()` wipes everything, including the frame about to be shown. Bitmaps never recycled | Pooled buffers/textures (inferred) | Periodic flash of stale frames + GC pressure from ~8 MB bitmaps |
+| **Fallback when frame isn't ready** | Draws `lastDecodedFrame` (an old frame) | Waits/uses buffered frame with timestamp | Visible judder: the same frame is held, then jumps |
+| **Compositing** | `surfaceHolder.lockCanvas()` = **software** Canvas, `saveLayer` at project size every frame | GPU/OpenGL path. APK ships `libeffect.so` (26 MB), `libtexturerender_native.so` | CPU rasterizes a 1080×1920 scene 60×/s in Matcha |
+| **Color conversion** | Done inside the platform retriever | `libyuv.so`, `libfastcv.so` (SIMD) present | Not a Matcha bottleneck once frames are small |
+| **Render pacing** | `sleep(16)` *after* drawing, redraws even when nothing changed | Vsync/clock-driven | Frame time = work + 16 ms, so real FPS is well under 60 |
+| **A/V clock** | Compose `withFrameNanos` clock with integer-ms truncation. Audio is started separately | One master clock, video chases it | Video drifts slow vs audio, so it feels late and uneven |
+| **UI coupling** | `currentTimeMs` is Compose state read in the screen body; `AndroidView.update` calls `setLayers()` every frame | Preview engine is decoupled from UI recomposition | Whole editor recomposes every frame while playing |
+
+---
+
+## 3. Root causes in Matcha (ranked, with code references)
+
+### 3.1 Per-frame thumbnail extraction instead of a decoder *(dominant cause)*
+`engine/render/RenderThread.kt`, `getVideoFrame()`:
+
+```kotlin
+val timeKey = timeOffsetMs / 40L
+...
+Thread {
+    val extracted = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+    if (videoFrameCache.size > 30) videoFrameCache.clear()
+    videoFrameCache[cacheKey] = extracted
+    lastDecodedFrame[uri] = extracted
+}.start()
+...
+frame = lastDecodedFrame[uri]   // returned while the real frame is still loading
+```
+
+Problems packed into these few lines:
+- **Exact-frame seek each time.** `OPTION_CLOSEST` must decode from the last keyframe to the requested frame. On typical phone footage (keyframe every 1 to 2 s) that is up to dozens of frames of decoding *per preview frame*.
+- **No look-ahead**, so the frame for time *T* is only requested at time *T* and arrives after *T*.
+- **Unbounded thread spawning** (one per 40 ms bucket) hitting one **non-thread-safe** `MediaMetadataRetriever`.
+- **Full-resolution bitmaps**, never recycled, **whole-cache clear** at 30 entries.
+- **Stale-frame fallback** (`lastDecodedFrame`) turns every miss into visible judder.
+
+### 3.2 Software canvas
+`RenderThread.run()` uses `surfaceHolder.lockCanvas()`. That is a CPU-rasterized canvas. `FrameRenderer.renderFrame` then does a project-sized `saveLayer`, bilinear + anti-aliased bitmap draws, and blend modes, all on the CPU.
+
+### 3.3 Per-frame allocation churn in `FrameRenderer`
+During playback, every frame can allocate: padded bitmaps (`Bitmap.createBitmap(... + 2*pad ...)`), an output bitmap per raster effect (`applyRasterEffectStack`), a **project-sized bitmap per group layer** (`GroupLayer` branch, ~8 MB at 1080×1920), a new `Paint` per text draw, and `Camera`/`Matrix` objects. That produces GC pauses that show up as hitches.
+
+### 3.4 UI thread does render-thread work every frame
+`EditorScreen.kt`:
+
+```kotlin
+AndroidView(
+    ...
+    update = { view ->
+        view.setLayers(layers)        // runs on every recomposition
+        view.setCurrentTimeMs(currentTimeMs)
+    }
+)
+```
+
+`currentTimeMs` changes every frame during playback, so `update` runs every frame, and `RenderThread.setLayers()` calls `flattenLeafLayers()` each time and can do `contentResolver.openInputStream` + `BitmapFactory.decodeStream` on the UI thread for any layer not yet cached.
+
+### 3.5 Playback clock truncation
+`EditorScreen.kt`:
+
+```kotlin
+val deltaMs = (frameTime - lastTime) / 1_000_000L   // integer ms
+lastTime = frameTime                                  // sub-ms remainder is thrown away
+```
+
+At 60 Hz each frame is 16.67 ms; truncating to 16 ms loses about 4% of time per frame. The timeline therefore runs slow relative to real time (and to the audio players), and the step size alternates between 16 and 17 ms.
+
+### 3.6 Pacing
+`sleep(16)` after drawing means the loop period is *draw time + 16 ms*, and it keeps redrawing identical frames when paused.
+
+---
+
+## 4. How to fix it
+
+Apply in this order. Each step is independently useful.
+
+### 4.1 Continuous `MediaCodec` decoder with a look-ahead buffer
+
+New file: `engine/render/VideoFrameSource.kt`
+
+What it does:
+- One **decode thread per video layer**, one `MediaExtractor` + `MediaCodec` (hardware decoder).
+- Decodes **forward continuously**, staying about 400 ms ahead of the requested time.
+- Seeks **only** on big jumps (scrubbing, loop-around) and then decodes forward.
+- Converts decoded frames to a **small preview bitmap** (max edge 640 px) by subsampling the YUV image, handling rotation.
+- Keeps frames in a `TreeMap<ptsUs, Bitmap>`; the renderer reads the frame at or before the playhead.
+- Bitmaps are pooled. Frames are only recycled once they are at least 250 ms behind the playhead, so the render thread never draws a recycled bitmap.
+
+```kotlin
+package com.dylnezx.matcha.animator.engine.render
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.Image
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.util.Log
+import java.util.TreeMap
+import kotlin.math.abs
+
+/**
+ * Continuous hardware decode into a small look-ahead buffer of preview-sized bitmaps.
+ * One instance per video URI. Thread-safe for frameAt() from the render thread.
+ */
+class VideoFrameSource(
+    private val context: Context,
+    private val uri: Uri,
+    private val maxEdge: Int = 640
+) {
+    /** Full (rotated) video size, so the renderer can scale preview frames back up. */
+    @Volatile var fullWidth = 0; private set
+    @Volatile var fullHeight = 0; private set
+
+    /** Incremented whenever a new frame is stored, so the render loop knows to redraw. */
+    @Volatile var version = 0; private set
+
+    @Volatile private var requestedUs = 0L
+    @Volatile private var running = true
+
+    private val lock = Any()
+    private val frames = TreeMap<Long, Bitmap>()
+    private val pool = ArrayDeque<Bitmap>()
+    private var pixels = IntArray(0)
+
+    private val thread = Thread(::decodeLoop, "matcha-vdec").apply { isDaemon = true; start() }
+
+    fun frameAt(timeMs: Long): Bitmap? {
+        val us = timeMs.coerceAtLeast(0L) * 1000L
+        requestedUs = us
+        synchronized(lock) {
+            return frames.floorEntry(us)?.value ?: frames.firstEntry()?.value
+        }
+    }
+
+    fun release() {
+        running = false
+        thread.interrupt()
+    }
+
+    private fun decodeLoop() {
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+        try {
+            extractor = MediaExtractor().apply { setDataSource(context, uri, null) }
+            val track = (0 until extractor.trackCount).firstOrNull {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: return
+            extractor.selectTrack(track)
+
+            val fmt = extractor.getTrackFormat(track)
+            val rotation = if (fmt.containsKey(MediaFormat.KEY_ROTATION)) fmt.getInteger(MediaFormat.KEY_ROTATION) else 0
+            val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
+            val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+            if (rotation % 180 == 0) { fullWidth = w; fullHeight = h } else { fullWidth = h; fullHeight = w }
+
+            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec.configure(fmt, null, null, 0)   // ByteBuffer output; we read Images
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var seekTargetUs = -1L      // where the last seek was aimed
+            var lastPts = -1L           // pts of last decoded frame since the last seek
+
+            while (running) {
+                val req = requestedUs
+                var oldest = -1L
+                var newest = -1L
+                synchronized(lock) {
+                    // Evict frames well behind the playhead (keep the floor frame for pausing).
+                    val floor = frames.floorKey(req)
+                    val it = frames.entries.iterator()
+                    while (it.hasNext()) {
+                        val e = it.next()
+                        if (floor != null && e.key < floor && e.key < req - BEHIND_KEEP_US) {
+                            pool.addLast(e.value); it.remove()
+                        } else break
+                    }
+                    if (frames.isNotEmpty()) { oldest = frames.firstKey(); newest = frames.lastKey() }
+                }
+
+                val needSeek = seekTargetUs < 0 ||
+                    (oldest >= 0 && req < oldest - BACK_SLACK_US) ||
+                    (abs(req - seekTargetUs) > FAR_US && lastPts >= 0 && req > lastPts + FAR_US)
+
+                if (needSeek) {
+                    extractor.seekTo(req, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    codec.flush()
+                    synchronized(lock) { frames.clear() }   // do not pool: render thread may hold one
+                    seekTargetUs = req
+                    lastPts = -1L
+                    inputDone = false
+                    outputDone = false
+                    oldest = -1L; newest = -1L
+                }
+
+                // Far enough ahead (or finished): idle instead of burning CPU.
+                if ((newest >= 0 && newest > req + LOOKAHEAD_US) || outputDone) {
+                    try { Thread.sleep(4) } catch (_: InterruptedException) { }
+                    continue
+                }
+
+                if (!inputDone) {
+                    val ii = codec.dequeueInputBuffer(0)
+                    if (ii >= 0) {
+                        val buf = codec.getInputBuffer(ii)!!
+                        val n = extractor.readSampleData(buf, 0)
+                        if (n < 0) {
+                            codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(ii, 0, n, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val oi = codec.dequeueOutputBuffer(info, 2_000)
+                if (oi >= 0) {
+                    val pts = info.presentationTimeUs
+                    lastPts = pts
+                    // Skip the colour conversion for frames that can never be shown.
+                    if (info.size > 0 && pts + SKIP_SLACK_US >= req) {
+                        val img = codec.getOutputImage(oi)
+                        if (img != null) {
+                            try {
+                                val bmp = toBitmap(img, rotation)
+                                synchronized(lock) { frames[pts] = bmp }
+                                version++
+                            } finally { img.close() }
+                        }
+                    }
+                    codec.releaseOutputBuffer(oi, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("VideoFrameSource", "decode failed for $uri", e)
+        } finally {
+            try { codec?.stop() } catch (_: Exception) { }
+            try { codec?.release() } catch (_: Exception) { }
+            try { extractor?.release() } catch (_: Exception) { }
+            synchronized(lock) { frames.clear(); pool.clear() }
+        }
+    }
+
+    private fun obtain(w: Int, h: Int): Bitmap {
+        synchronized(lock) {
+            val b = pool.removeFirstOrNull()
+            if (b != null && b.width == w && b.height == h && b.isMutable) return b
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** YUV_420_888 -> small ARGB bitmap, subsampled, rotated. */
+    private fun toBitmap(img: Image, rotation: Int): Bitmap {
+        val crop = img.cropRect
+        val cw = crop.width()
+        val ch = crop.height()
+        val step = maxOf(1, (maxOf(cw, ch) + maxEdge - 1) / maxEdge)
+        val sw = cw / step
+        val sh = ch / step
+        val ow = if (rotation % 180 == 0) sw else sh
+        val oh = if (rotation % 180 == 0) sh else sw
+        if (pixels.size < ow * oh) pixels = IntArray(ow * oh)
+
+        val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
+        val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
+        val hd = (if (rotation % 180 == 0) ch else cw) >= 720   // BT.709 for HD, else BT.601
+
+        for (j in 0 until sh) {
+            val sy = crop.top + j * step
+            val yRow = sy * yP.rowStride
+            val uRow = (sy shr 1) * uP.rowStride
+            val vRow = (sy shr 1) * vP.rowStride
+            for (i in 0 until sw) {
+                val sx = crop.left + i * step
+                val y = (yB.get(yRow + sx * yP.pixelStride).toInt() and 0xFF) - 16
+                val u = (uB.get(uRow + (sx shr 1) * uP.pixelStride).toInt() and 0xFF) - 128
+                val v = (vB.get(vRow + (sx shr 1) * vP.pixelStride).toInt() and 0xFF) - 128
+                val c = (if (y < 0) 0 else y) * 298
+                val r: Int; val g: Int; val b: Int
+                if (hd) {
+                    r = (c + 459 * v + 128) shr 8
+                    g = (c - 55 * u - 136 * v + 128) shr 8
+                    b = (c + 541 * u + 128) shr 8
+                } else {
+                    r = (c + 409 * v + 128) shr 8
+                    g = (c - 100 * u - 208 * v + 128) shr 8
+                    b = (c + 516 * u + 128) shr 8
+                }
+                val argb = (0xFF shl 24) or
+                    (r.coerceIn(0, 255) shl 16) or
+                    (g.coerceIn(0, 255) shl 8) or
+                    b.coerceIn(0, 255)
+                val idx = when (rotation) {
+                    90 -> i * ow + (ow - 1 - j)
+                    180 -> (sh - 1 - j) * ow + (sw - 1 - i)
+                    270 -> (sw - 1 - i) * ow + j
+                    else -> j * ow + i
+                }
+                pixels[idx] = argb
+            }
+        }
+        val out = obtain(ow, oh)
+        out.setPixels(pixels, 0, ow, 0, 0, ow, oh)
+        return out
+    }
+
+    private companion object {
+        const val LOOKAHEAD_US = 400_000L     // stay this far ahead of the playhead
+        const val BEHIND_KEEP_US = 250_000L   // never recycle frames newer than this
+        const val SKIP_SLACK_US = 200_000L    // don't convert frames older than this
+        const val BACK_SLACK_US = 250_000L    // backwards jump beyond cache => seek
+        const val FAR_US = 1_000_000L         // forward jump beyond this => seek
+    }
+}
+```
+
+**Wire it into `RenderThread.kt`** (replace the retriever / `Thread{}` / `videoFrameCache` / `lastDecodedFrame` machinery):
+
+```kotlin
+private val bitmapCache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
+private val videoSources = java.util.concurrent.ConcurrentHashMap<String, VideoFrameSource>()
+private val loader = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+@Volatile private var layers: List<Layer> = emptyList()
+@Volatile private var layersVersion = 0
+
+fun setLayers(newLayers: List<Layer>) {
+    if (newLayers === layers) return                 // UI calls this a lot; ignore no-ops
+    layers = newLayers
+    layersVersion++
+    loader.execute { preload(newLayers) }            // never decode on the UI thread
+}
+
+private fun preload(newLayers: List<Layer>) {
+    val leaf = newLayers.flattenLeafLayers()
+    leaf.filterIsInstance<MediaLayer>().forEach { layer ->
+        if (bitmapCache.containsKey(layer.uri) || videoSources.containsKey(layer.uri)) return@forEach
+        try {
+            val uri = Uri.parse(layer.uri)
+            val bmp = try {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { null }
+            if (bmp != null) bitmapCache[layer.uri] = bmp
+            else videoSources[layer.uri] = VideoFrameSource(context, uri)
+        } catch (e: Exception) {
+            Log.e("RenderThread", "Failed to load media: ${layer.uri}", e)
+        }
+    }
+    leaf.filterIsInstance<Model3DLayer>().forEach { layer ->
+        com.dylnezx.matcha.animator.engine.model3d.ObjMeshCache.getMesh(context, layer.objUri)
+        if (!layer.textureUri.isNullOrBlank()) {
+            com.dylnezx.matcha.animator.engine.model3d.Texture3DCache.getTexturePixels(context, layer.textureUri)
+        }
+    }
+}
+
+private fun getVideoFrame(uri: String, timeOffsetMs: Long): Bitmap? =
+    videoSources[uri]?.frameAt(timeOffsetMs)
+
+private fun videoFullSize(uri: String): Pair<Int, Int>? {
+    val s = videoSources[uri] ?: return null
+    return if (s.fullWidth > 0) s.fullWidth to s.fullHeight else null
+}
+
+fun setRunning(running: Boolean) {
+    isRunning = running
+    if (!running) {
+        videoSources.values.forEach { it.release() }
+        videoSources.clear()
+        bitmapCache.clear()
+        loader.shutdown()
+    }
+}
+```
+
+**Important: preview frames are smaller than the video, so `FrameRenderer` must scale them back up.** Without this, a 1080×1920 clip would draw at 360×640 on the project canvas. Add a provider parameter and apply the scale in the two places `MediaLayer` uses the bitmap:
+
+```kotlin
+// FrameRenderer.renderFrame / renderLayersList: new optional parameter
+videoFullSizeProvider: ((uri: String) -> Pair<Int, Int>?)? = null,
+```
+
+```kotlin
+// 1) bounds block (the "val (halfW, halfH) = when (layer) { is MediaLayer -> ..." part)
+if (bmp != null) {
+    val full = if (bitmapCache[layer.uri] == null) videoFullSizeProvider?.invoke(layer.uri) else null
+    val ps = if (full != null) full.first.toFloat() / bmp.width else 1f
+    val halfBounds = (bmp.width * ps / 2f) to (bmp.height * ps / 2f)
+    mediaBoundsCache[layer.uri] = halfBounds
+    halfBounds
+} else { ... }
+```
+
+```kotlin
+// 2) draw block, right before applyRasterEffectStack / drawBitmap for MediaLayer
+val full = if (bitmapCache[layer.uri] == null) videoFullSizeProvider?.invoke(layer.uri) else null
+val ps = if (full != null) full.first.toFloat() / currentBitmap.width else 1f
+canvas.save()
+canvas.scale(ps, ps)
+// ... existing padding + applyRasterEffectStack + canvas.drawBitmap(...) ...
+canvas.restore()
+```
+
+Pass `videoFullSizeProvider = { uri -> videoFullSize(uri) }` from `RenderThread.run()`. Leave it `null` in `Mp4Exporter` so export keeps using full-resolution frames and is unchanged.
+
+> Note: the effect padding value (`maxRasterPadding`) is in *source pixels*, so with a scaled preview bitmap, effects that depend on pixel radius (blur size, etc.) look proportionally larger or smaller than in export. Divide the padding and pixel-radius parameters by `ps` in preview, or accept a small preview/export difference.
+
+### 4.2 Hardware canvas + render only when something changed + steady pacing
+
+Replace `RenderThread.run()`:
+
+```kotlin
+@Volatile var dirty = true            // set true in every setter (layers, selection, size, surface)
+private var useHw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+override fun run() {
+    val frameNs = 16_666_667L
+    var next = System.nanoTime()
+    var lastTime = Long.MIN_VALUE
+    var lastLayersVer = -1
+    var lastVideoVer = -1
+
+    while (isRunning) {
+        val t = currentTimeMs
+        val videoVer = videoSources.values.sumOf { it.version }
+        if (dirty || t != lastTime || layersVersion != lastLayersVer || videoVer != lastVideoVer) {
+            dirty = false; lastTime = t; lastLayersVer = layersVersion; lastVideoVer = videoVer
+            var canvas: Canvas? = null
+            try {
+                canvas = try {
+                    if (useHw) surfaceHolder.lockHardwareCanvas() else surfaceHolder.lockCanvas()
+                } catch (e: Exception) {
+                    useHw = false                      // device refused it: fall back for good
+                    surfaceHolder.lockCanvas()
+                }
+                if (canvas != null && canvasWidth > 0 && canvasHeight > 0) {
+                    canvas.drawColor(Color.BLACK)
+                    val scale = minOf(canvasWidth.toFloat() / projWidth, canvasHeight.toFloat() / projHeight)
+                    canvas.save()
+                    canvas.translate((canvasWidth - projWidth * scale) / 2f, (canvasHeight - projHeight * scale) / 2f)
+                    canvas.scale(scale, scale)
+                    FrameRenderer.renderFrame(
+                        canvas = canvas, layers = layers, curTimeMs = t,
+                        projWidth = projWidth, projHeight = projHeight,
+                        bitmapCache = bitmapCache,
+                        videoFrameProvider = { uri, ms -> getVideoFrame(uri, ms) },
+                        videoFullSizeProvider = { uri -> videoFullSize(uri) },
+                        selectedLayerId = selectedLayerId, isExport = false
+                    )
+                    canvas.restore()
+                }
+            } finally {
+                canvas?.let { surfaceHolder.unlockCanvasAndPost(it) }
+            }
+        }
+        next += frameNs
+        val sleepMs = (next - System.nanoTime()) / 1_000_000L
+        if (sleepMs > 0) try { sleep(sleepMs) } catch (_: InterruptedException) { } else next = System.nanoTime()
+    }
+}
+```
+
+Also make `selectedLayerId` set `dirty = true`, and set `dirty = true` in `onSurfaceChanged` / `setProjectDimensions`.
+
+Things to know about the hardware canvas:
+- A GPU-backed canvas cannot draw bitmaps larger than the device's max texture size (commonly 4096 px; sometimes 8192). Still images from the gallery can exceed that. Decode them with `BitmapFactory.Options.inSampleSize` (or `ImageDecoder` with a target size) in `preload()`.
+- The fallback above (`catch -> lockCanvas()`) keeps the app working on a device that refuses `lockHardwareCanvas()`.
+
+### 4.3 Stop doing render-thread work on every recomposition
+
+`RenderSurfaceView.setLayers` (cheap guard so the identity check in `RenderThread` is reached with no extra work):
+
+```kotlin
+fun setLayers(layers: List<Layer>) {
+    if (layers === currentLayers) return
+    currentLayers = layers
+    renderThread?.setLayers(layers)
+}
+```
+
+`EditorScreen.kt` `AndroidView.update` is fine after that, since it becomes a few field writes per frame. Follow-up (optional but valuable): read `currentTimeMs` as late as possible (inside lambdas / `drawBehind` / `snapshotFlow`) so playback does not recompose the entire editor 60×/s. Pushing the time to the render thread through `snapshotFlow { currentTimeMs }.collect { view.setCurrentTimeMs(it) }` inside a `LaunchedEffect` does this without recomposition.
+
+### 4.4 Fix the playback clock
+
+In the playback `LaunchedEffect` in `EditorScreen.kt`, accumulate nanoseconds instead of truncating each frame:
+
+```kotlin
+var lastTime = withFrameNanos { it }
+var carryNs = 0L
+...
+while (isPlaying) {
+    withFrameNanos { frameTime ->
+        carryNs += frameTime - lastTime
+        lastTime = frameTime
+        val deltaMs = carryNs / 1_000_000L
+        carryNs -= deltaMs * 1_000_000L
+        val sceneDuration = currentSceneDurationState.value.coerceAtLeast(100L)
+        val prevTimeMs = currentTimeMs
+        currentTimeMs = (currentTimeMs + deltaMs) % sceneDuration
+        // ... existing audio start/stop logic unchanged ...
+    }
+}
+```
+
+Now the timeline advances at real wall-clock speed instead of about 4% slow, which also reduces A/V drift.
+
+### 4.5 Smaller follow-ups (after the above)
+
+- **Reuse bitmaps and `Paint` objects in `FrameRenderer`.** Keep a small pool keyed by size for padded/effect output bitmaps; make the `Paint` in `drawTextLayerContent` a field. Allocate the group-layer bitmap once per size, not per frame.
+- **Pre-populate `mediaBoundsCache` from `VideoFrameSource.fullWidth/fullHeight`.** Today `getLayerHalfBounds` can call `MediaMetadataRetriever.setDataSource` on the UI thread on touch if bounds aren't cached yet.
+- **Preview quality mode.** Render the preview at about half project resolution (scale the canvas) and run expensive raster effects (`applyCpu`) at that size; keep full resolution for export only.
+- **Verify the RuntimeShader path.** `applyRasterEffectStack` draws `RuntimeShader` into a `Canvas(Bitmap)`, which is a software canvas. Check on device that those effects actually run on the GPU. If they fall into the `catch` and use `applyCpu`, heavy effects (blur, glow, distort) will dominate frame time regardless of the decoder fix.
+
+---
+
+## 5. How to verify it worked
+
+1. **Before/after on the same clip** (e.g. 1080p30, 10 s, one layer, no effects). Use *Developer options → Profile HWUI rendering* or `adb shell dumpsys gfxinfo <package> framestats`. For the SurfaceView thread, simply log the time between `unlockCanvasAndPost` calls.
+2. **Log decoder health**: temporarily log `lastPts - requestedUs` from `VideoFrameSource` during playback. It should stay positive (about +400 ms). If it goes negative, the decoder is not keeping up (usually the YUV→ARGB loop). In that case lower `maxEdge` to 480 or move conversion to libyuv/NDK.
+3. **Scrub test**: drag the playhead around. The first frame after a jump should appear within roughly one GOP decode, with no thread pile-up (check `adb shell ps -T` for a single `matcha-vdec` per clip).
+4. **Memory**: confirm the heap no longer sawtooths by ~8 MB per frame in Android Studio's profiler.
+5. **Multi-layer test**: two or three overlapping video layers. Each gets its own decoder thread; devices have a limited number of hardware decoder instances, so expect a ceiling (see caveats).
+
+Expected result (to be confirmed by measurement, not guaranteed): steady playback at the clip's frame rate for 1 to 2 simple video layers on a mid-range phone.
+
+---
+
+## 6. Caveats and limits
+
+- **Not compiled or run.** I could not build the Android project here. Expect to fix small compile details (imports, nullability) and to tune constants.
+- **CapCut comparison is inferential.** Library names (`libttvesdk`, `libeffect`, `libvideodec`, `libttffmpeg`, `libyuv`, `libtexturerender_native`) show *what it ships*, not exactly how its pipeline is wired. Real CapCut also probably uses proxy files and a full GPU compositor, which is a bigger architectural step than this patch.
+- **Hardware decoder instance limit.** Phones typically allow only a handful of concurrent hardware decoders. Many simultaneous video layers may need an LRU of active sources (only decode layers that are visible at the playhead; release others).
+- **Color accuracy.** The Kotlin YUV conversion assumes limited-range BT.601/709. Full-range or HDR/10-bit sources can look slightly off in preview (export is unaffected if it keeps using the existing path).
+- **Variable frame rate / B-frames.** `frameAt` returns the latest frame at or before the playhead by presentation time, which handles B-frame reordering correctly, but extremely irregular VFR clips may hold a frame slightly longer.
+- **Long-term direction.** The step that really closes the gap with CapCut is moving compositing to the GPU (OpenGL ES / `SurfaceTexture` per video, effects as fragment shaders). The patch above gets most of the visible smoothness without rewriting the renderer.
