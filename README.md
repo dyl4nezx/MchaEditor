@@ -6,7 +6,7 @@ DAW and editing video combined in one app.
 MchaEditor (`com.dylnezx.matcha.animator`) is an Android app that unifies a digital audio workstation (DAW) with a multi-layer video editor & animator on a single timeline. Built with Kotlin, Jetpack Compose, OpenCV, and an optional Rust JNI core (`libmatcha_core.so`), it lets you produce beats, record and pitch-correct vocals, animate keyframes, composite visual effects, and export finished videos without switching apps.
 ---
 Why MchaEditor?
-Most mobile creators bounce between separate apps to make music, edit vocals, and cut video. MchaEditor brings both worlds onto one shared timeline—syncing audio BPM, MIDI instruments, drum pads, and real-time DSP directly alongside video layers, easing curves, and optical flow.
+Most mobile creators bounce between separate apps to make music, edit vocals, and cut video. MchaEditor brings both worlds onto one shared timeline syncing audio BPM, MIDI instruments, drum pads, and real-time DSP directly alongside video layers, easing curves, and optical flow.
 ---
 Features
 Digital Audio Workstation (DAW)
